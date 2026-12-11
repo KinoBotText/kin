@@ -1,0 +1,6 @@
+{
+  "name": "КиноКод",
+  "description": "Спокойный киногид в тёмной изумрудной эстетике: каталог TMDB, поиск фильма по кадру через ИИ, новости кино, подборки по настроению и легальные площадки.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
