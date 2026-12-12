@@ -20,19 +20,49 @@ import {
   searchMovies,
 } from './server/tmdb.ts';
 import { analyzeMovieFrame } from './server/gemini.ts';
-import { slugifyRu } from './src/utils/slug.ts';
+import {
+  getTelegramWebhookSecret,
+  isTelegramBotConfigured,
+  registerTelegramWebhook,
+  sendTelegramMessage,
+  verifyTelegramInitData,
+} from './server/telegram.ts';
+import { extractFilmIdFromParam, slugifyRu } from './src/utils/slug.ts';
 import type {
   AdBanner,
+  AdPlacement,
   CuratedFilmRecord,
   FrameIdentifyCandidate,
   NewsArticle,
   WatchLink,
+  WatchlistItem,
 } from './src/types/cinema.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const SESSION_SECRET =
   process.env.ADMIN_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const DAILY_FRAME_LIMIT = 12;
+
+// Per-IP daily quota tracker for fresh Gemini frame analyses (cache hits do not consume quota)
+const frameQuotaMap = new Map<string, { count: number; resetAt: number }>();
+
+function checkAndConsumeQuota(ip: string, consume: boolean): { allowed: boolean; remaining: number } {
+  const now = Date.now();
+  const windowMs = 24 * 60 * 60 * 1000;
+  let entry = frameQuotaMap.get(ip);
+  if (!entry || now > entry.resetAt) {
+    entry = { count: 0, resetAt: now + windowMs };
+    frameQuotaMap.set(ip, entry);
+  }
+  if (entry.count >= DAILY_FRAME_LIMIT) {
+    return { allowed: false, remaining: 0 };
+  }
+  if (consume) {
+    entry.count += 1;
+  }
+  return { allowed: true, remaining: Math.max(0, DAILY_FRAME_LIMIT - entry.count) };
+}
 
 function sanitizeHttpUrl(rawUrl: string | undefined): string | null {
   if (!rawUrl || typeof rawUrl !== 'string') return null;
@@ -124,6 +154,177 @@ function escapeXml(str: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
+}
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+interface DynamicSeoTags {
+  title: string;
+  description: string;
+  imageUrl?: string;
+  url: string;
+  jsonLd?: Record<string, unknown>;
+}
+
+async function resolveDynamicSeo(req: Request): Promise<DynamicSeoTags> {
+  const baseUrl = getBaseUrl(req);
+  const reqPath = req.path;
+  const canonicalUrl = `${baseUrl}${reqPath === '/' ? '' : reqPath}`;
+  const defaultTags: DynamicSeoTags = {
+    title: 'КиноКод — киногид, подборки по настроению и поиск фильма по кадру',
+    description:
+      'КиноКод — новинки кино, подборки по настроению, новости кино, поиск фильма по кадру и ссылки только на официальные площадки.',
+    imageUrl: `${baseUrl}/src/assets/images/hero_cinema_emerald_1796900441841.jpg`,
+    url: canonicalUrl,
+    jsonLd: {
+      '@context': 'https://schema.org',
+      '@type': 'WebSite',
+      name: 'КиноКод',
+      url: baseUrl,
+    },
+  };
+
+  try {
+    if (reqPath.startsWith('/film/')) {
+      const slug = reqPath.slice('/film/'.length);
+      const id = extractFilmIdFromParam(slug);
+      if (id) {
+        const movie = await getMovieDetail(id);
+        if (movie) {
+          const title = `${movie.title} (${movie.year}) — где смотреть легально | КиноКод`;
+          const desc = `${movie.title} (${movie.year}): ${movie.overview.slice(0, 145)}`;
+          const rawImg = movie.backdropUrl || movie.posterUrl;
+          const imageUrl = rawImg
+            ? rawImg.startsWith('http')
+              ? rawImg
+              : `${baseUrl}${rawImg}`
+            : defaultTags.imageUrl;
+          return {
+            title,
+            description: desc,
+            imageUrl,
+            url: canonicalUrl,
+            jsonLd: {
+              '@context': 'https://schema.org',
+              '@type': 'Movie',
+              name: movie.title,
+              alternateName: movie.originalTitle,
+              datePublished: movie.releaseDate || movie.year,
+              description: movie.overview,
+              image: imageUrl,
+              url: canonicalUrl,
+            },
+          };
+        }
+      }
+    }
+
+    if (reqPath.startsWith('/news/')) {
+      const slug = reqPath.slice('/news/'.length);
+      const state = await getStoreState();
+      const article = state.news.find((n) => n.slug === slug);
+      if (article) {
+        const imageUrl = article.coverUrl.startsWith('http')
+          ? article.coverUrl
+          : `${baseUrl}${article.coverUrl}`;
+        return {
+          title: `${article.title} | КиноКод`,
+          description: article.excerpt,
+          imageUrl,
+          url: canonicalUrl,
+          jsonLd: {
+            '@context': 'https://schema.org',
+            '@type': 'NewsArticle',
+            headline: article.title,
+            datePublished: article.publishedAt,
+            description: article.excerpt,
+            image: imageUrl,
+            url: canonicalUrl,
+          },
+        };
+      }
+    }
+
+    if (reqPath === '/find-by-frame') {
+      return {
+        ...defaultTags,
+        title: 'Найти фильм по кадру — распознавание по скриншоту | КиноКод',
+        description:
+          'Загрузите скриншот из фильма: анализ сцены и проверка совпадений по базе TMDB с оценкой уверенности.',
+      };
+    }
+
+    if (reqPath === '/news') {
+      return {
+        ...defaultTags,
+        title: 'Новости кино — премьеры, фестивали и стриминг | КиноКод',
+        description:
+          'Свежие новости киноиндустрии, обзоры фестивалей и даты цифровых релизов на КиноКоде.',
+      };
+    }
+
+    if (reqPath === '/watchlist') {
+      return {
+        ...defaultTags,
+        title: 'Хочу посмотреть — ваш список фильмов | КиноКод',
+        description: 'Персональный список фильмов «Хочу посмотреть» на КиноКоде.',
+      };
+    }
+  } catch {
+    // Fallback cleanly to default tags
+  }
+
+  return defaultTags;
+}
+
+function applySeoToHtml(html: string, seo: DynamicSeoTags): string {
+  const safeTitle = escapeHtml(seo.title);
+  const safeDesc = escapeHtml(seo.description);
+  const safeUrl = escapeHtml(seo.url);
+  const safeImg = seo.imageUrl ? escapeHtml(seo.imageUrl) : '';
+
+  let out = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`);
+  out = out.replace(
+    /<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i,
+    `<meta name="description" content="${safeDesc}" />`
+  );
+  out = out.replace(
+    /<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i,
+    `<meta property="og:title" content="${safeTitle}" />`
+  );
+  out = out.replace(
+    /<meta\s+property="og:description"\s+content="[^"]*"\s*\/?>/i,
+    `<meta property="og:description" content="${safeDesc}" />`
+  );
+  out = out.replace(
+    /<meta\s+name="twitter:title"\s+content="[^"]*"\s*\/?>/i,
+    `<meta name="twitter:title" content="${safeTitle}" />`
+  );
+  out = out.replace(
+    /<meta\s+name="twitter:description"\s+content="[^"]*"\s*\/?>/i,
+    `<meta name="twitter:description" content="${safeDesc}" />`
+  );
+
+  const extraTags: string[] = [
+    `<meta property="og:url" content="${safeUrl}" />`,
+    `<link rel="canonical" href="${safeUrl}" />`,
+  ];
+  if (safeImg) {
+    extraTags.push(`<meta property="og:image" content="${safeImg}" />`);
+    extraTags.push(`<meta name="twitter:image" content="${safeImg}" />`);
+  }
+  if (seo.jsonLd) {
+    const safeJson = JSON.stringify(seo.jsonLd).replace(/</g, '\\u003c');
+    extraTags.push(`<script type="application/ld+json">${safeJson}</script>`);
+  }
+
+  return out.replace('</head>', `    ${extraTags.join('\n    ')}\n  </head>`);
 }
 
 async function startServer() {
@@ -258,7 +459,37 @@ async function startServer() {
     }
   });
 
-  // Gemini frame recognition + TMDB verification
+  // Watch-link click counter ("Где смотреть легально")
+  app.post('/api/watch-click', async (req, res) => {
+    try {
+      const body = req.body as { tmdbId?: number; linkId?: string };
+      const tmdbId = Number(body.tmdbId);
+      const linkId = String(body.linkId || '').trim();
+      if (!Number.isFinite(tmdbId) || !linkId) {
+        res.status(400).json({ error: 'Некорректные параметры площадки.' });
+        return;
+      }
+
+      let updatedClicks = 0;
+      await updateStoreState((state) => {
+        const film = state.curatedFilms.find((f) => f.tmdbId === tmdbId);
+        if (film) {
+          const link = film.watchLinks.find((w) => w.id === linkId);
+          if (link) {
+            link.clicks = (link.clicks ?? 0) + 1;
+            updatedClicks = link.clicks;
+          }
+        }
+        return state;
+      });
+
+      res.json({ ok: true, clicks: updatedClicks });
+    } catch {
+      res.status(500).json({ error: 'Не удалось учесть переход.' });
+    }
+  });
+
+  // Gemini frame recognition + SHA-256 cache + daily IP quota + TMDB verification
   app.post('/api/identify-frame', async (req, res) => {
     try {
       const body = req.body as { imageBase64?: string; mimeType?: string };
@@ -286,6 +517,34 @@ async function startServer() {
         return;
       }
 
+      const frameHash = crypto.createHash('sha256').update(base64Data).digest('hex');
+      const state = await getStoreState();
+      const cached = state.frameCache.find((c) => c.hash === frameHash);
+
+      const clientIp = req.ip || 'unknown';
+      if (cached) {
+        const quotaStatus = checkAndConsumeQuota(clientIp, false);
+        void updateStoreState((s) => {
+          const item = s.frameCache.find((c) => c.hash === frameHash);
+          if (item) item.hits += 1;
+          return s;
+        }).catch(() => {});
+        res.json({
+          ...cached.result,
+          fromCache: true,
+          remainingQuota: quotaStatus.remaining,
+        });
+        return;
+      }
+
+      const quota = checkAndConsumeQuota(clientIp, true);
+      if (!quota.allowed) {
+        res.status(429).json({
+          error: `Достигнут суточный лимит (${DAILY_FRAME_LIMIT} распознаваний в сутки). Попробуйте снова завтра или подпишитесь на наш Telegram.`,
+        });
+        return;
+      }
+
       const analysis = await analyzeMovieFrame(base64Data, mimeType);
       const verifiedCandidates: FrameIdentifyCandidate[] = await Promise.all(
         analysis.candidates.slice(0, 3).map(async (cand) => {
@@ -303,10 +562,30 @@ async function startServer() {
         verifiedCandidates.length === 0 ||
         !hasVerifiedMatch;
 
-      res.json({
+      const resultPayload = {
         isUncertain,
         reasoningSummary: analysis.reasoningSummary,
         candidates: verifiedCandidates,
+      };
+
+      // Save to Neon/local cache (cap at 200 entries)
+      void updateStoreState((s) => {
+        const nextCache = [
+          {
+            hash: frameHash,
+            result: resultPayload,
+            hits: 1,
+            createdAt: new Date().toISOString(),
+          },
+          ...s.frameCache.filter((c) => c.hash !== frameHash),
+        ].slice(0, 200);
+        return { ...s, frameCache: nextCache };
+      }).catch(() => {});
+
+      res.json({
+        ...resultPayload,
+        fromCache: false,
+        remainingQuota: quota.remaining,
       });
     } catch (err) {
       const msg =
@@ -386,6 +665,212 @@ async function startServer() {
     }
   });
 
+  // Telegram Mini App Watchlist Sync (verified via TELEGRAM_BOT_TOKEN HMAC-SHA256)
+  app.get('/api/watchlist/sync', async (req, res) => {
+    try {
+      const initData = String(req.headers['x-telegram-init-data'] || '');
+      const user = verifyTelegramInitData(initData);
+      if (!user) {
+        res.status(401).json({ error: 'Сессия Telegram Mini App не подтверждена.' });
+        return;
+      }
+      const state = await getStoreState();
+      const items = state.telegramWatchlists[String(user.id)] ?? [];
+      res.json({ user, items });
+    } catch {
+      res.status(500).json({ error: 'Ошибка синхронизации списка.' });
+    }
+  });
+
+  app.put('/api/watchlist/sync', async (req, res) => {
+    try {
+      const initData = String(req.headers['x-telegram-init-data'] || '');
+      const user = verifyTelegramInitData(initData);
+      if (!user) {
+        res.status(401).json({ error: 'Сессия Telegram Mini App не подтверждена.' });
+        return;
+      }
+
+      const rawItems = (req.body as { items?: unknown }).items;
+      if (!Array.isArray(rawItems)) {
+        res.status(400).json({ error: 'Некорректный формат списка.' });
+        return;
+      }
+
+      const sanitized: WatchlistItem[] = rawItems.slice(0, 200).map((it) => {
+        const item = it as Partial<WatchlistItem>;
+        return {
+          id: Number(item.id) || 0,
+          slug: String(item.slug || '').slice(0, 120),
+          title: String(item.title || 'Фильм').slice(0, 140),
+          year: String(item.year || '—').slice(0, 10),
+          posterUrl: sanitizeImageOrPath(item.posterUrl ?? undefined) || null,
+          voteAverage: Number(item.voteAverage) || 0,
+          genres: Array.isArray(item.genres)
+            ? item.genres.map((g) => String(g).slice(0, 40)).slice(0, 5)
+            : [],
+          addedAt: String(item.addedAt || new Date().toISOString()),
+        };
+      }).filter((it) => it.id > 0);
+
+      await updateStoreState((state) => ({
+        ...state,
+        telegramWatchlists: {
+          ...state.telegramWatchlists,
+          [String(user.id)]: sanitized,
+        },
+      }));
+
+      res.json({ ok: true, count: sanitized.length });
+    } catch {
+      res.status(500).json({ error: 'Не удалось сохранить список в облако.' });
+    }
+  });
+
+  // Telegram Bot Webhook (for users -> Mini App button, for owner TELEGRAM_ADMIN_ID -> manage site from Telegram!)
+  app.post('/api/telegram/webhook', async (req, res) => {
+    try {
+      if (!isTelegramBotConfigured()) {
+        res.status(200).json({ ok: true });
+        return;
+      }
+      const headerSecret = String(req.headers['x-telegram-bot-api-secret-token'] || '');
+      const expectedSecret = getTelegramWebhookSecret();
+      if (!headerSecret || !timingSafeComparePlain(headerSecret, expectedSecret)) {
+        res.status(403).json({ error: 'Forbidden' });
+        return;
+      }
+
+      const update = req.body as {
+        message?: {
+          chat?: { id: number };
+          from?: { id: number; first_name?: string };
+          text?: string;
+        };
+      };
+
+      const msg = update.message;
+      if (!msg?.chat?.id || !msg.text) {
+        res.json({ ok: true });
+        return;
+      }
+
+      const chatId = msg.chat.id;
+      const fromId = msg.from?.id;
+      const text = msg.text.trim();
+      const baseUrl = getBaseUrl(req);
+      const adminIdEnv = Number(process.env.TELEGRAM_ADMIN_ID || 0);
+      const isOwner = adminIdEnv > 0 && fromId === adminIdEnv;
+
+      if (text.startsWith('/start')) {
+        await sendTelegramMessage(
+          chatId,
+          '<b>Добро пожаловать в КиноКод!</b>\n\nИщите фильмы, узнавайте кино по кадру и сохраняйте подборки в «Хочу посмотреть».',
+          {
+            inline_keyboard: [
+              [{ text: 'Открыть КиноКод', web_app: { url: baseUrl } }],
+              [{ text: 'Найти фильм по кадру', web_app: { url: `${baseUrl}/find-by-frame` } }],
+            ],
+          }
+        );
+        res.json({ ok: true });
+        return;
+      }
+
+      if (!isOwner) {
+        await sendTelegramMessage(
+          chatId,
+          'Нажмите кнопку ниже, чтобы открыть каталог фильмов и поиск по кадру КиноКод:',
+          {
+            inline_keyboard: [[{ text: 'Открыть КиноКод', web_app: { url: baseUrl } }]],
+          }
+        );
+        res.json({ ok: true });
+        return;
+      }
+
+      // Owner-only commands
+      if (text.startsWith('/stats')) {
+        const state = await getStoreState();
+        const totalAdClicks = state.ads.reduce((acc, a) => acc + a.clicks, 0);
+        const totalWatchClicks = state.curatedFilms.reduce(
+          (acc, f) => acc + f.watchLinks.reduce((s, w) => s + (w.clicks ?? 0), 0),
+          0
+        );
+        await sendTelegramMessage(
+          chatId,
+          `<b>Статистика КиноКода</b>\n\n` +
+            `• Клики по рекламе: <b>${totalAdClicks}</b>\n` +
+            `• Клики по площадкам просмотра: <b>${totalWatchClicks}</b>\n` +
+            `• Настроенных фильмов: <b>${state.curatedFilms.length}</b>\n` +
+            `• Новостей: <b>${state.news.length}</b>\n` +
+            `• Кадров в кэше: <b>${state.frameCache.length}</b>`
+        );
+      } else if (text.startsWith('/news ')) {
+        const raw = text.slice('/news '.length).trim();
+        const [rawTitle, ...restParts] = raw.split('|');
+        const title = (rawTitle || '').trim();
+        const content = restParts.join('|').trim();
+        if (!title || !content) {
+          await sendTelegramMessage(
+            chatId,
+            'Формат команды:\n<code>/news Заголовок новости | Полный текст новости</code>'
+          );
+        } else {
+          const id = `news-${Date.now()}`;
+          const article: NewsArticle = {
+            id,
+            slug: `${slugifyRu(title)}-${id.slice(-4)}`,
+            title: title.slice(0, 180),
+            excerpt: content.slice(0, 180),
+            content: content.slice(0, 8000),
+            coverUrl: '/src/assets/images/news_festival_premiere_1796900443287.jpg',
+            category: 'Киноновости',
+            publishedAt: new Date().toISOString().slice(0, 10),
+          };
+          await updateStoreState((s) => ({ ...s, news: [article, ...s.news] }));
+          await sendTelegramMessage(
+            chatId,
+            `Новость опубликована: <b>${escapeHtml(article.title)}</b>\n${baseUrl}/news/${article.slug}`
+          );
+        }
+      } else if (text.startsWith('/ad ')) {
+        const raw = text.slice('/ad '.length).trim();
+        const [placementRaw, titleRaw, urlRaw] = raw.split('|').map((s) => (s || '').trim());
+        const validPlacements: AdPlacement[] = ['below_search', 'film_page', 'news_feed'];
+        const cleanUrl = sanitizeHttpUrl(urlRaw);
+        if (!validPlacements.includes(placementRaw as AdPlacement) || !titleRaw || !cleanUrl) {
+          await sendTelegramMessage(
+            chatId,
+            'Формат команды:\n<code>/ad below_search | Заголовок | https://ссылка</code>\nМеста: below_search, film_page, news_feed'
+          );
+        } else {
+          await updateStoreState((s) => ({
+            ...s,
+            ads: s.ads.map((a) =>
+              a.placement === placementRaw
+                ? { ...a, title: titleRaw.slice(0, 140), targetUrl: cleanUrl, active: true }
+                : a
+            ),
+          }));
+          await sendTelegramMessage(chatId, `Баннер <b>${placementRaw}</b> обновлён.`);
+        }
+      } else {
+        await sendTelegramMessage(
+          chatId,
+          '<b>Команды администратора КиноКода:</b>\n\n' +
+            '• <code>/stats</code> — статистика кликов и контента\n' +
+            '• <code>/news Заголовок | Текст</code> — добавить новость\n' +
+            '• <code>/ad below_search | Заголовок | https://...</code> — обновить баннер'
+        );
+      }
+
+      res.json({ ok: true });
+    } catch {
+      res.status(200).json({ ok: true });
+    }
+  });
+
   // Admin auth status
   app.get('/api/admin/status', async (_req, res) => {
     try {
@@ -396,13 +881,15 @@ async function startServer() {
         needsSetup: !envPass && !hasStoredHash,
         tmdbConfigured: isTmdbConfigured(),
         storageMode: getStorageMode(),
+        telegramBotConfigured: isTelegramBotConfigured(),
+        telegramAdminConfigured: Boolean(process.env.TELEGRAM_ADMIN_ID?.trim()),
       });
     } catch {
       res.status(500).json({ error: 'Не удалось проверить статус админки.' });
     }
   });
 
-  // First-run admin password setup (only if ADMIN_PASSWORD env is unset and no hash saved)
+  // First-run admin password setup
   app.post('/api/admin/setup', async (req, res) => {
     try {
       const envPass = process.env.ADMIN_PASSWORD?.trim();
@@ -469,6 +956,10 @@ async function startServer() {
   app.get('/api/admin/overview', requireAdmin, async (_req, res) => {
     try {
       const state = await getStoreState();
+      const totalWatchClicks = state.curatedFilms.reduce(
+        (acc, f) => acc + f.watchLinks.reduce((s, w) => s + (w.clicks ?? 0), 0),
+        0
+      );
       res.json({
         curatedFilms: state.curatedFilms,
         news: state.news,
@@ -477,13 +968,28 @@ async function startServer() {
         moods: MOOD_COLLECTIONS,
         tmdbConfigured: isTmdbConfigured(),
         storageMode: getStorageMode(),
+        telegramBotConfigured: isTelegramBotConfigured(),
+        telegramAdminConfigured: Boolean(process.env.TELEGRAM_ADMIN_ID?.trim()),
+        cachedFramesCount: state.frameCache.length,
+        totalWatchClicks,
       });
     } catch {
       res.status(500).json({ error: 'Не удалось загрузить данные админки.' });
     }
   });
 
-  // Admin: upsert curated film + legal watch links
+  // Admin: register Telegram webhook
+  app.post('/api/admin/telegram/set-webhook', requireAdmin, async (req, res) => {
+    const baseUrl = getBaseUrl(req);
+    const result = await registerTelegramWebhook(baseUrl);
+    if (!result.ok) {
+      res.status(400).json({ error: result.description || 'Не удалось привязать вебхук.' });
+      return;
+    }
+    res.json({ ok: true, webhookUrl: `${baseUrl}/api/telegram/webhook` });
+  });
+
+  // Admin: upsert curated film + legal watch links (preserving existing click counts)
   app.post('/api/admin/films', requireAdmin, async (req, res) => {
     try {
       const body = req.body as Partial<CuratedFilmRecord>;
@@ -498,37 +1004,44 @@ async function startServer() {
         return;
       }
 
-      const watchLinks: WatchLink[] = [];
-      for (const link of body.watchLinks ?? []) {
-        const cleanUrl = sanitizeHttpUrl(link.url);
-        const serviceName = String(link.serviceName || '').trim();
-        if (serviceName && cleanUrl) {
-          watchLinks.push({
-            id: String(link.id || crypto.randomUUID()),
-            serviceName: serviceName.slice(0, 60),
-            url: cleanUrl,
-            note: String(link.note || '').trim().slice(0, 80) || undefined,
-          });
-        }
-      }
-
-      const record: CuratedFilmRecord = {
-        tmdbId,
-        slug: `${tmdbId}-${slugifyRu(title)}`,
-        title: title.slice(0, 140),
-        originalTitle: String(body.originalTitle || title).trim().slice(0, 140),
-        year: String(body.year || '—').trim().slice(0, 10),
-        posterUrl: sanitizeImageOrPath(body.posterUrl ?? undefined) || null,
-        moodTags: Array.isArray(body.moodTags)
-          ? body.moodTags.map((t) => String(t).trim()).filter(Boolean)
-          : [],
-        editorialNote: String(body.editorialNote || '').trim().slice(0, 600),
-        featured: Boolean(body.featured),
-        watchLinks,
-        updatedAt: new Date().toISOString(),
-      };
-
       const updated = await updateStoreState((state) => {
+        const existingFilm = state.curatedFilms.find((f) => f.tmdbId === tmdbId);
+        const existingClicksById = new Map(
+          (existingFilm?.watchLinks ?? []).map((w) => [w.id, w.clicks ?? 0])
+        );
+
+        const watchLinks: WatchLink[] = [];
+        for (const link of body.watchLinks ?? []) {
+          const cleanUrl = sanitizeHttpUrl(link.url);
+          const serviceName = String(link.serviceName || '').trim();
+          if (serviceName && cleanUrl) {
+            const linkId = String(link.id || crypto.randomUUID());
+            watchLinks.push({
+              id: linkId,
+              serviceName: serviceName.slice(0, 60),
+              url: cleanUrl,
+              note: String(link.note || '').trim().slice(0, 80) || undefined,
+              clicks: existingClicksById.get(linkId) ?? link.clicks ?? 0,
+            });
+          }
+        }
+
+        const record: CuratedFilmRecord = {
+          tmdbId,
+          slug: `${tmdbId}-${slugifyRu(title)}`,
+          title: title.slice(0, 140),
+          originalTitle: String(body.originalTitle || title).trim().slice(0, 140),
+          year: String(body.year || '—').trim().slice(0, 10),
+          posterUrl: sanitizeImageOrPath(body.posterUrl ?? undefined) || null,
+          moodTags: Array.isArray(body.moodTags)
+            ? body.moodTags.map((t) => String(t).trim()).filter(Boolean)
+            : [],
+          editorialNote: String(body.editorialNote || '').trim().slice(0, 600),
+          featured: Boolean(body.featured),
+          watchLinks,
+          updatedAt: new Date().toISOString(),
+        };
+
         const idx = state.curatedFilms.findIndex((f) => f.tmdbId === tmdbId);
         if (idx >= 0) {
           state.curatedFilms[idx] = record;
@@ -538,7 +1051,8 @@ async function startServer() {
         return state;
       });
 
-      res.json({ curatedFilms: updated.curatedFilms, saved: record });
+      const saved = updated.curatedFilms.find((f) => f.tmdbId === tmdbId);
+      res.json({ curatedFilms: updated.curatedFilms, saved });
     } catch {
       res.status(500).json({ error: 'Не удалось сохранить фильм в админке.' });
     }
@@ -759,24 +1273,54 @@ async function startServer() {
     }
   });
 
-  // Frontend serving (Vite dev middleware or dist static build)
+  // Frontend serving with dynamic server-side OG/SEO meta injection for Telegram & search crawlers
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
+
+    app.use(async (req, res, next) => {
+      if (
+        req.method !== 'GET' ||
+        req.path.startsWith('/api/') ||
+        req.path.startsWith('/src/') ||
+        req.path.startsWith('/@') ||
+        req.path.startsWith('/node_modules/') ||
+        path.extname(req.path) !== ''
+      ) {
+        return next();
+      }
+      try {
+        const rawHtml = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf-8');
+        const seo = await resolveDynamicSeo(req);
+        const withSeo = applySeoToHtml(rawHtml, seo);
+        const transformed = await vite.transformIndexHtml(req.originalUrl, withSeo);
+        res.status(200).set({ 'Content-Type': 'text/html' }).end(transformed);
+      } catch (e) {
+        vite.ssrFixStacktrace(e as Error);
+        next(e);
+      }
+    });
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      const indexHtml = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexHtml)) {
-        res.sendFile(indexHtml);
-      } else {
+    const indexHtmlPath = path.join(distDir, 'index.html');
+    const cachedTemplate = fs.existsSync(indexHtmlPath)
+      ? fs.readFileSync(indexHtmlPath, 'utf-8')
+      : '';
+
+    app.use(express.static(distDir, { index: false }));
+    app.get('*', async (req, res) => {
+      if (!cachedTemplate) {
         res.status(404).send('Build not found');
+        return;
       }
+      const seo = await resolveDynamicSeo(req);
+      const html = applySeoToHtml(cachedTemplate, seo);
+      res.status(200).set({ 'Content-Type': 'text/html' }).end(html);
     });
   }
 
