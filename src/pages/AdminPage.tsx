@@ -47,6 +47,25 @@ interface AdminOverview {
   totalWatchClicks?: number;
 }
 
+interface TelegramDiagnostics {
+  configured: boolean;
+  resolvedBaseUrl: string;
+  adminIdConfigured: boolean;
+  adminIdValid: boolean;
+  bot?: {
+    id: number;
+    username: string;
+    firstName: string;
+  };
+  webhook?: {
+    url: string;
+    pendingUpdateCount: number;
+    lastErrorMessage?: string;
+    lastErrorDate?: string;
+  };
+  error?: string;
+}
+
 const PRESET_SERVICES = ['YouTube', 'Кинопоиск', 'Okko', 'Иви', 'Wink', 'Kion', 'Premier', 'Apple TV'];
 
 const COVER_PRESETS = [
@@ -133,10 +152,22 @@ export function AdminPage() {
   // Ads local edits
   const [adsDraft, setAdsDraft] = useState<AdBanner[]>([]);
   const [settingsDraft, setSettingsDraft] = useState<SiteSettings | null>(null);
+  const [telegramDiag, setTelegramDiag] = useState<TelegramDiagnostics | null>(null);
+  const [diagLoading, setDiagLoading] = useState(false);
 
   const showToast = (msg: string) => {
     setNotice(msg);
-    window.setTimeout(() => setNotice(null), 3500);
+    window.setTimeout(() => setNotice(null), 4000);
+  };
+
+  const handleUnauthorized = (res: Response): boolean => {
+    if (res.status === 401) {
+      setToken(null);
+      setOverview(null);
+      setAuthError('Сессия администратора истекла — войдите заново.');
+      return true;
+    }
+    return false;
   };
 
   useEffect(() => {
@@ -146,19 +177,32 @@ export function AdminPage() {
       .catch(() => {});
   }, []);
 
+  const loadTelegramDiagnostics = async (authToken: string) => {
+    setDiagLoading(true);
+    try {
+      const res = await fetch('/api/admin/telegram/diagnostics', {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (handleUnauthorized(res)) return;
+      if (res.ok) {
+        setTelegramDiag((await res.json()) as TelegramDiagnostics);
+      }
+    } finally {
+      setDiagLoading(false);
+    }
+  };
+
   const loadOverview = async (authToken: string) => {
     const res = await fetch('/api/admin/overview', {
       headers: { Authorization: `Bearer ${authToken}` },
     });
-    if (res.status === 401) {
-      setToken(null);
-      return;
-    }
+    if (handleUnauthorized(res)) return;
     if (!res.ok) return;
     const data = (await res.json()) as AdminOverview;
     setOverview(data);
     setAdsDraft(data.ads);
     setSettingsDraft(data.settings);
+    void loadTelegramDiagnostics(authToken);
   };
 
   const handleAuthSubmit = async (e: FormEvent) => {
@@ -1213,49 +1257,131 @@ export function AdminPage() {
           </form>
 
           <div className="rounded-2xl border border-white/[0.08] bg-[#101614] p-5 sm:p-6 space-y-4 lg:col-span-5">
-            <h2 className="font-display text-2xl font-semibold text-[#F1F5F3]">
-              Telegram-бот и Mini App
-            </h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-2xl font-semibold text-[#F1F5F3]">
+                Telegram-бот и Mini App
+              </h2>
+              <button
+                type="button"
+                disabled={diagLoading || !token}
+                onClick={() => token && void loadTelegramDiagnostics(token)}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#0B100E] px-2.5 py-1 text-xs text-[#A9B7B0] hover:text-white disabled:opacity-50"
+              >
+                <RotateCcw className={`h-3.5 w-3.5 ${diagLoading ? 'animate-spin' : ''}`} />
+                <span>Проверить</span>
+              </button>
+            </div>
             <p className="text-xs leading-relaxed text-[#9AA7A1]">
-              Подключите токен бота от @BotFather в переменных окружения (<span className="font-mono">TELEGRAM_BOT_TOKEN</span> и <span className="font-mono">TELEGRAM_ADMIN_ID</span>), чтобы управлять сайтом прямо из Telegram и синхронизировать списки пользователей.
+              Привяжите вебхук и проверьте диагностику: здесь сразу видно, какой бот подключён, доходят ли обновления и верный ли числовой <span className="font-mono">TELEGRAM_ADMIN_ID</span>.
             </p>
 
             <div className="space-y-2 rounded-xl border border-white/[0.08] bg-[#0B100E] p-4 text-xs text-[#C6D1CC]">
               <div>
                 Токен бота: {overview.telegramBotConfigured ? 'подключён' : 'не задан'}
               </div>
+              {telegramDiag?.bot && (
+                <div>
+                  Бот: <span className="font-mono text-[#70BE9F]">@{telegramDiag.bot.username}</span> ({telegramDiag.bot.firstName})
+                </div>
+              )}
               <div>
-                ID владельца: {overview.telegramAdminConfigured ? 'подключён' : 'не задан'}
+                ID владельца:{' '}
+                {!overview.telegramAdminConfigured
+                  ? 'не задан'
+                  : telegramDiag && !telegramDiag.adminIdValid
+                    ? 'ошибка формата (нужен числовой ID, узнайте через /myid в боте)'
+                    : 'подключён'}
               </div>
+              {telegramDiag?.resolvedBaseUrl && (
+                <div className="break-all">
+                  Адрес сайта: <span className="font-mono text-[#A9B7B0]">{telegramDiag.resolvedBaseUrl}</span>
+                </div>
+              )}
+              {telegramDiag?.webhook && (
+                <div className="space-y-1 border-t border-white/[0.06] pt-2">
+                  <div className="break-all">
+                    Вебхук в Telegram:{' '}
+                    <span className="font-mono text-[#70BE9F]">
+                      {telegramDiag.webhook.url || 'не привязан'}
+                    </span>
+                  </div>
+                  {telegramDiag.webhook.pendingUpdateCount > 0 && (
+                    <div className="text-[#E6C57A]">
+                      Ожидают обработки: {telegramDiag.webhook.pendingUpdateCount}
+                    </div>
+                  )}
+                  {telegramDiag.webhook.lastErrorMessage && (
+                    <div className="text-[#E09B9B]">
+                      Ошибка Telegram: {telegramDiag.webhook.lastErrorMessage}
+                    </div>
+                  )}
+                </div>
+              )}
+              {telegramDiag?.error && (
+                <div className="text-[#E09B9B]">Ошибка токена: {telegramDiag.error}</div>
+              )}
             </div>
 
-            <button
-              type="button"
-              disabled={!overview.telegramBotConfigured}
-              onClick={async () => {
-                if (!token) return;
-                const res = await fetch('/api/admin/telegram/set-webhook', {
-                  method: 'POST',
-                  headers: { Authorization: `Bearer ${token}` },
-                });
-                const data = await res.json();
-                if (!res.ok) {
-                  showToast(data.error || 'Не удалось привязать вебхук.');
-                  return;
-                }
-                showToast(`Вебхук бота подключён: ${data.webhookUrl}`);
-              }}
-              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#1B7A58]/60 bg-[#132920] px-4 py-2.5 text-sm font-medium text-[#DCF4E9] hover:bg-[#1B7A58] disabled:opacity-45"
-            >
-              <Send className="h-4 w-4" />
-              <span>Привязать вебхук к этому домену</span>
-            </button>
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                disabled={!overview.telegramBotConfigured}
+                onClick={async () => {
+                  if (!token) return;
+                  const res = await fetch('/api/admin/telegram/set-webhook', {
+                    method: 'POST',
+                    headers: { Authorization: `Bearer ${token}` },
+                  });
+                  if (handleUnauthorized(res)) return;
+                  const data = await res.json();
+                  if (!res.ok) {
+                    showToast(data.error || 'Не удалось привязать вебхук.');
+                    return;
+                  }
+                  showToast(
+                    data.menuConfigured
+                      ? `Вебхук и кнопка меню «КиноКод» подключены: ${data.webhookUrl}`
+                      : `Вебхук бота подключён: ${data.webhookUrl}`
+                  );
+                  void loadTelegramDiagnostics(token);
+                }}
+                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#1B7A58]/60 bg-[#132920] px-4 py-2.5 text-sm font-medium text-[#DCF4E9] hover:bg-[#1B7A58] disabled:opacity-45"
+              >
+                <Send className="h-4 w-4" />
+                <span>Привязать вебхук и кнопку меню</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!overview.telegramBotConfigured || !overview.telegramAdminConfigured}
+                onClick={async () => {
+                  if (!token) return;
+                  const res = await fetch('/api/admin/telegram/test', {
+                    method: 'POST',
+                    headers: { Authorization: `Bearer ${token}` },
+                  });
+                  if (handleUnauthorized(res)) return;
+                  const data = await res.json();
+                  if (!res.ok) {
+                    showToast(data.error || 'Не удалось отправить тест.');
+                    return;
+                  }
+                  showToast('Тестовое сообщение отправлено вам в Telegram!');
+                }}
+                className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border border-white/[0.12] bg-[#0B100E] px-4 py-2 text-xs font-medium text-[#D5DFDA] hover:border-[#22966C]/50 hover:text-white disabled:opacity-45"
+              >
+                <span>Отправить тестовое сообщение мне</span>
+              </button>
+            </div>
 
             <div className="space-y-1.5 border-t border-white/[0.07] pt-3 text-xs text-[#8D9C95]">
-              <div className="font-medium text-[#D5DFDA]">Команды в чате с ботом:</div>
-              <div><span className="font-mono text-[#70BE9F]">/stats</span> — статистика кликов</div>
-              <div><span className="font-mono text-[#70BE9F]">/news Заголовок | Текст</span> — новая статья</div>
-              <div><span className="font-mono text-[#70BE9F]">/ad below_search | Заголовок | Ссылка</span> — баннер</div>
+              <div className="font-medium text-[#D5DFDA]">Команды и возможности бота:</div>
+              <div><span className="font-mono text-[#70BE9F]">/start</span> — меню и кнопки Mini App</div>
+              <div><span className="font-mono text-[#70BE9F]">/myid</span> — узнать свой числовой Telegram ID</div>
+              <div><span className="font-mono text-[#70BE9F]">Фото кадра</span> — отправьте кадр боту, и он найдёт фильм</div>
+              <div><span className="font-mono text-[#70BE9F]">/stats</span> — статистика кликов (админ)</div>
+              <div><span className="font-mono text-[#70BE9F]">/news Заголовок | Текст</span> — новая статья (админ)</div>
+              <div><span className="font-mono text-[#70BE9F]">/ad below_search | Заголовок | Ссылка</span> — баннер (админ)</div>
             </div>
           </div>
         </div>
