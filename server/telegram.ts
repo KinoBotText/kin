@@ -68,13 +68,20 @@ export function verifyTelegramInitData(initData: string): TelegramAuthUser | nul
   }
 }
 
+export interface TelegramSendResult {
+  ok: boolean;
+  description?: string;
+}
+
 export async function sendTelegramMessage(
   chatId: number | string,
   text: string,
   replyMarkup?: Record<string, unknown>
-): Promise<boolean> {
+): Promise<TelegramSendResult> {
   const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
-  if (!botToken) return false;
+  if (!botToken) {
+    return { ok: false, description: 'TELEGRAM_BOT_TOKEN не задан.' };
+  }
   try {
     const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
       method: 'POST',
@@ -87,15 +94,26 @@ export async function sendTelegramMessage(
         ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
       }),
     });
-    return res.ok;
-  } catch {
-    return false;
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      description?: string;
+    };
+    if (!res.ok || !data.ok) {
+      console.error('[Telegram sendMessage error]', res.status, data.description);
+      return { ok: false, description: data.description || `HTTP ${res.status}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Network error';
+    console.error('[Telegram sendMessage exception]', message);
+    return { ok: false, description: message };
   }
 }
 
 export async function registerTelegramWebhook(appBaseUrl: string): Promise<{
   ok: boolean;
   description?: string;
+  menuConfigured?: boolean;
 }> {
   const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
   if (!botToken) {
@@ -113,14 +131,168 @@ export async function registerTelegramWebhook(appBaseUrl: string): Promise<{
         url: webhookUrl,
         secret_token: secretToken,
         allowed_updates: ['message'],
+        drop_pending_updates: false,
       }),
     });
     const data = (await res.json()) as { ok: boolean; description?: string };
-    return data;
+    if (!data.ok) {
+      return data;
+    }
+
+    // Automatically register bot slash commands & persistent Mini App menu button
+    let menuConfigured = false;
+    try {
+      await fetch(`https://api.telegram.org/bot${botToken}/setMyCommands`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          commands: [
+            { command: 'start', description: 'Открыть КиноКод и поиск по кадру' },
+            { command: 'myid', description: 'Показать ваш числовой Telegram ID' },
+          ],
+        }),
+      });
+
+      if (cleanBase.startsWith('https://')) {
+        const menuRes = await fetch(`https://api.telegram.org/bot${botToken}/setChatMenuButton`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            menu_button: {
+              type: 'web_app',
+              text: 'КиноКод',
+              web_app: { url: cleanBase },
+            },
+          }),
+        });
+        menuConfigured = menuRes.ok;
+      }
+    } catch {
+      // Non-fatal if menu button setup fails
+    }
+
+    return { ok: true, description: data.description, menuConfigured };
   } catch (err) {
     return {
       ok: false,
       description: err instanceof Error ? err.message : 'Ошибка подключения к Telegram Bot API',
     };
+  }
+}
+
+export interface TelegramBotDiagnostics {
+  configured: boolean;
+  bot?: {
+    id: number;
+    username: string;
+    firstName: string;
+  };
+  webhook?: {
+    url: string;
+    pendingUpdateCount: number;
+    lastErrorMessage?: string;
+    lastErrorDate?: string;
+  };
+  error?: string;
+}
+
+export async function getTelegramDiagnostics(): Promise<TelegramBotDiagnostics> {
+  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!botToken) {
+    return { configured: false, error: 'TELEGRAM_BOT_TOKEN не задан.' };
+  }
+
+  try {
+    const [meRes, whRes] = await Promise.all([
+      fetch(`https://api.telegram.org/bot${botToken}/getMe`),
+      fetch(`https://api.telegram.org/bot${botToken}/getWebhookInfo`),
+    ]);
+
+    const meData = (await meRes.json()) as {
+      ok?: boolean;
+      description?: string;
+      result?: { id: number; username?: string; first_name?: string };
+    };
+    if (!meData.ok || !meData.result) {
+      return {
+        configured: true,
+        error: meData.description || 'Неверный TELEGRAM_BOT_TOKEN (getMe не прошёл).',
+      };
+    }
+
+    const whData = (await whRes.json()) as {
+      ok?: boolean;
+      result?: {
+        url?: string;
+        pending_update_count?: number;
+        last_error_message?: string;
+        last_error_date?: number;
+      };
+    };
+
+    return {
+      configured: true,
+      bot: {
+        id: meData.result.id,
+        username: meData.result.username || '',
+        firstName: meData.result.first_name || 'Bot',
+      },
+      webhook: whData.ok && whData.result
+        ? {
+            url: whData.result.url || '',
+            pendingUpdateCount: whData.result.pending_update_count ?? 0,
+            lastErrorMessage: whData.result.last_error_message || undefined,
+            lastErrorDate: whData.result.last_error_date
+              ? new Date(whData.result.last_error_date * 1000).toISOString()
+              : undefined,
+          }
+        : undefined,
+    };
+  } catch (err) {
+    return {
+      configured: true,
+      error: err instanceof Error ? err.message : 'Ошибка запроса к Telegram Bot API',
+    };
+  }
+}
+
+export async function downloadTelegramPhoto(
+  fileId: string
+): Promise<{ base64: string; mimeType: string } | null> {
+  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!botToken || !fileId) return null;
+
+  try {
+    const fileInfoRes = await fetch(
+      `https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`
+    );
+    const fileInfo = (await fileInfoRes.json()) as {
+      ok?: boolean;
+      result?: { file_path?: string; file_size?: number };
+    };
+    const filePath = fileInfo.result?.file_path;
+    if (!fileInfo.ok || !filePath) return null;
+    if ((fileInfo.result?.file_size ?? 0) > 5 * 1024 * 1024) return null;
+
+    const downloadRes = await fetch(
+      `https://api.telegram.org/file/bot${botToken}/${filePath}`
+    );
+    if (!downloadRes.ok) return null;
+    const arrayBuf = await downloadRes.arrayBuffer();
+    if (arrayBuf.byteLength > 5 * 1024 * 1024) return null;
+
+    const lower = filePath.toLowerCase();
+    const mimeType = lower.endsWith('.png')
+      ? 'image/png'
+      : lower.endsWith('.webp')
+        ? 'image/webp'
+        : 'image/jpeg';
+
+    return {
+      base64: Buffer.from(arrayBuf).toString('base64'),
+      mimeType,
+    };
+  } catch {
+    return null;
   }
 }
