@@ -21,6 +21,8 @@ import {
 } from './server/tmdb.ts';
 import { analyzeMovieFrame } from './server/gemini.ts';
 import {
+  downloadTelegramPhoto,
+  getTelegramDiagnostics,
   getTelegramWebhookSecret,
   isTelegramBotConfigured,
   registerTelegramWebhook,
@@ -39,8 +41,25 @@ import type {
 } from './src/types/cinema.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
-const SESSION_SECRET =
-  process.env.ADMIN_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+function resolveSessionSecret(): string {
+  const explicit = process.env.ADMIN_SESSION_SECRET?.trim();
+  if (explicit) return explicit;
+  const seed = [
+    process.env.ADMIN_PASSWORD?.trim(),
+    process.env.DATABASE_URL?.trim(),
+    process.env.TELEGRAM_BOT_TOKEN?.trim(),
+  ]
+    .filter(Boolean)
+    .join('|');
+  if (seed) {
+    return crypto
+      .createHmac('sha256', 'kinokod-session-secret-v1')
+      .update(seed)
+      .digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+const SESSION_SECRET = resolveSessionSecret();
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const DAILY_FRAME_LIMIT = 12;
 
@@ -142,9 +161,116 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
 function getBaseUrl(req: Request): string {
   const envUrl = process.env.APP_URL?.trim();
   if (envUrl && envUrl !== 'MY_APP_URL') {
-    return envUrl.replace(/\/+$/, '');
+    let normalized = envUrl.replace(/\/+$/, '');
+    if (!/^https?:\/\//i.test(normalized)) {
+      normalized = `https://${normalized}`;
+    } else if (
+      normalized.startsWith('http://') &&
+      !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(normalized)
+    ) {
+      normalized = normalized.replace(/^http:\/\//i, 'https://');
+    }
+    return normalized;
   }
-  return `${req.protocol}://${req.get('host')}`;
+  const host = req.get('host') || 'localhost:3000';
+  const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const isLocal = /^(localhost|127\.0\.0\.1)(:|$)/i.test(host);
+  const proto = isLocal ? protoHeader || 'http' : 'https';
+  return `${proto}://${host}`;
+}
+
+interface FrameRecognitionOutcome {
+  isUncertain: boolean;
+  reasoningSummary: string;
+  candidates: FrameIdentifyCandidate[];
+  fromCache: boolean;
+  remainingQuota: number;
+}
+
+class FrameQuotaError extends Error {
+  statusCode: number;
+  constructor(message: string, statusCode = 429) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+async function runFrameRecognition(
+  base64Data: string,
+  mimeType: string,
+  quotaKey: string
+): Promise<FrameRecognitionOutcome> {
+  const frameHash = crypto.createHash('sha256').update(base64Data).digest('hex');
+  const state = await getStoreState();
+  const cached = state.frameCache.find((c) => c.hash === frameHash);
+
+  if (cached) {
+    const quotaStatus = checkAndConsumeQuota(quotaKey, false);
+    void updateStoreState((s) => {
+      const item = s.frameCache.find((c) => c.hash === frameHash);
+      if (item) item.hits += 1;
+      return s;
+    }).catch(() => {});
+    return {
+      ...cached.result,
+      fromCache: true,
+      remainingQuota: quotaStatus.remaining,
+    };
+  }
+
+  const quotaCheck = checkAndConsumeQuota(quotaKey, false);
+  if (!quotaCheck.allowed) {
+    throw new FrameQuotaError(
+      `Достигнут суточный лимит (${DAILY_FRAME_LIMIT} распознаваний в сутки). Попробуйте снова завтра или подпишитесь на наш Telegram.`,
+      429
+    );
+  }
+
+  const analysis = await analyzeMovieFrame(base64Data, mimeType);
+  const quotaAfter = checkAndConsumeQuota(quotaKey, true);
+
+  const verifiedCandidates: FrameIdentifyCandidate[] = await Promise.all(
+    analysis.candidates.slice(0, 3).map(async (cand) => {
+      const tmdbMatch = await findTmdbMatch(cand.titleRu, cand.originalTitle, cand.year);
+      return {
+        ...cand,
+        tmdbMatch,
+      };
+    })
+  );
+
+  const hasVerifiedMatch = verifiedCandidates.some((c) => c.tmdbMatch !== null);
+  const isUncertain =
+    analysis.isUncertain || verifiedCandidates.length === 0 || !hasVerifiedMatch;
+
+  const resultPayload = {
+    isUncertain,
+    reasoningSummary: analysis.reasoningSummary,
+    candidates: verifiedCandidates,
+  };
+
+  // Save to Neon/local cache (cap at 200 entries)
+  void updateStoreState((s) => {
+    const nextCache = [
+      {
+        hash: frameHash,
+        result: resultPayload,
+        hits: 1,
+        createdAt: new Date().toISOString(),
+      },
+      ...s.frameCache.filter((c) => c.hash !== frameHash),
+    ].slice(0, 200);
+    return { ...s, frameCache: nextCache };
+  }).catch(() => {});
+
+  return {
+    ...resultPayload,
+    fromCache: false,
+    remainingQuota: quotaAfter.remaining,
+  };
 }
 
 function escapeXml(str: string): string {
@@ -517,77 +643,14 @@ async function startServer() {
         return;
       }
 
-      const frameHash = crypto.createHash('sha256').update(base64Data).digest('hex');
-      const state = await getStoreState();
-      const cached = state.frameCache.find((c) => c.hash === frameHash);
-
       const clientIp = req.ip || 'unknown';
-      if (cached) {
-        const quotaStatus = checkAndConsumeQuota(clientIp, false);
-        void updateStoreState((s) => {
-          const item = s.frameCache.find((c) => c.hash === frameHash);
-          if (item) item.hits += 1;
-          return s;
-        }).catch(() => {});
-        res.json({
-          ...cached.result,
-          fromCache: true,
-          remainingQuota: quotaStatus.remaining,
-        });
-        return;
-      }
-
-      const quota = checkAndConsumeQuota(clientIp, true);
-      if (!quota.allowed) {
-        res.status(429).json({
-          error: `Достигнут суточный лимит (${DAILY_FRAME_LIMIT} распознаваний в сутки). Попробуйте снова завтра или подпишитесь на наш Telegram.`,
-        });
-        return;
-      }
-
-      const analysis = await analyzeMovieFrame(base64Data, mimeType);
-      const verifiedCandidates: FrameIdentifyCandidate[] = await Promise.all(
-        analysis.candidates.slice(0, 3).map(async (cand) => {
-          const tmdbMatch = await findTmdbMatch(cand.titleRu, cand.originalTitle, cand.year);
-          return {
-            ...cand,
-            tmdbMatch,
-          };
-        })
-      );
-
-      const hasVerifiedMatch = verifiedCandidates.some((c) => c.tmdbMatch !== null);
-      const isUncertain =
-        analysis.isUncertain ||
-        verifiedCandidates.length === 0 ||
-        !hasVerifiedMatch;
-
-      const resultPayload = {
-        isUncertain,
-        reasoningSummary: analysis.reasoningSummary,
-        candidates: verifiedCandidates,
-      };
-
-      // Save to Neon/local cache (cap at 200 entries)
-      void updateStoreState((s) => {
-        const nextCache = [
-          {
-            hash: frameHash,
-            result: resultPayload,
-            hits: 1,
-            createdAt: new Date().toISOString(),
-          },
-          ...s.frameCache.filter((c) => c.hash !== frameHash),
-        ].slice(0, 200);
-        return { ...s, frameCache: nextCache };
-      }).catch(() => {});
-
-      res.json({
-        ...resultPayload,
-        fromCache: false,
-        remainingQuota: quota.remaining,
-      });
+      const outcome = await runFrameRecognition(base64Data, mimeType, clientIp);
+      res.json(outcome);
     } catch (err) {
+      if (err instanceof FrameQuotaError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
       const msg =
         err instanceof Error ? err.message : 'Не удалось распознать кадр через Gemini API.';
       res.status(500).json({ error: msg });
@@ -746,44 +809,129 @@ async function startServer() {
           chat?: { id: number };
           from?: { id: number; first_name?: string };
           text?: string;
+          photo?: Array<{ file_id: string; width: number; height: number }>;
         };
       };
 
       const msg = update.message;
-      if (!msg?.chat?.id || !msg.text) {
+      if (!msg?.chat?.id) {
         res.json({ ok: true });
         return;
       }
 
       const chatId = msg.chat.id;
       const fromId = msg.from?.id;
-      const text = msg.text.trim();
+      const text = (msg.text || '').trim();
       const baseUrl = getBaseUrl(req);
-      const adminIdEnv = Number(process.env.TELEGRAM_ADMIN_ID || 0);
-      const isOwner = adminIdEnv > 0 && fromId === adminIdEnv;
+      const adminIdEnv = Number(process.env.TELEGRAM_ADMIN_ID?.trim() || 0);
+      const isOwner = Number.isFinite(adminIdEnv) && adminIdEnv > 0 && fromId === adminIdEnv;
 
-      if (text.startsWith('/start')) {
+      const sendWithMiniAppFallback = async (messageText: string, buttons: unknown[][]) => {
+        const resMsg = await sendTelegramMessage(chatId, messageText, {
+          inline_keyboard: buttons,
+        });
+        if (!resMsg.ok) {
+          await sendTelegramMessage(
+            chatId,
+            `${messageText}\n\nСайт: ${baseUrl}`
+          );
+        }
+      };
+
+      // Photo sent directly to bot -> recognize movie frame!
+      if (Array.isArray(msg.photo) && msg.photo.length > 0 && !text) {
+        const bestPhoto = msg.photo[msg.photo.length - 1];
+        const downloaded = await downloadTelegramPhoto(bestPhoto.file_id);
+        if (!downloaded) {
+          await sendWithMiniAppFallback(
+            'Не удалось загрузить фото. Попробуйте загрузить кадр прямо в разделе поиска по кадру:',
+            [[{ text: 'Найти фильм по кадру', web_app: { url: `${baseUrl}/find-by-frame` } }]]
+          );
+          res.json({ ok: true });
+          return;
+        }
+
+        try {
+          const outcome = await runFrameRecognition(
+            downloaded.base64,
+            downloaded.mimeType,
+            `tg:${fromId || chatId}`
+          );
+          const top = outcome.candidates[0];
+          if (!top) {
+            await sendWithMiniAppFallback(
+              `Не удалось точно узнать фильм по этому кадру.\n\n${escapeHtml(outcome.reasoningSummary)}`,
+              [[{ text: 'Открыть поиск по кадру', web_app: { url: `${baseUrl}/find-by-frame` } }]]
+            );
+          } else {
+            const titleLine = top.tmdbMatch
+              ? `${top.tmdbMatch.title} (${top.tmdbMatch.year})`
+              : `${top.titleRu || top.originalTitle} (${top.year})`;
+            const filmUrl = top.tmdbMatch
+              ? `${baseUrl}/film/${top.tmdbMatch.id}-${slugifyRu(top.tmdbMatch.title)}`
+              : `${baseUrl}/find-by-frame`;
+            const lines = [
+              outcome.isUncertain
+                ? `<b>Возможный вариант (${top.confidence}%):</b> ${escapeHtml(titleLine)}`
+                : `<b>Похоже, это фильм (${top.confidence}%):</b> ${escapeHtml(titleLine)}`,
+              top.clue ? `\n${escapeHtml(top.clue)}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n');
+
+            await sendWithMiniAppFallback(lines, [
+              [{ text: top.tmdbMatch ? 'Где смотреть и подробности' : 'Открыть в КиноКоде', web_app: { url: filmUrl } }],
+            ]);
+          }
+        } catch (err) {
+          const reason =
+            err instanceof FrameQuotaError
+              ? err.message
+              : 'Распознавание по фото ещё не настроено (добавьте GEMINI_API_KEY на сервере). А каталог и поиск уже работают!';
+          await sendWithMiniAppFallback(escapeHtml(reason), [
+            [{ text: 'Открыть КиноКод', web_app: { url: baseUrl } }],
+          ]);
+        }
+
+        res.json({ ok: true });
+        return;
+      }
+
+      if (!text) {
+        res.json({ ok: true });
+        return;
+      }
+
+      if (text.startsWith('/myid')) {
         await sendTelegramMessage(
           chatId,
-          '<b>Добро пожаловать в КиноКод!</b>\n\nИщите фильмы, узнавайте кино по кадру и сохраняйте подборки в «Хочу посмотреть».',
-          {
-            inline_keyboard: [
-              [{ text: 'Открыть КиноКод', web_app: { url: baseUrl } }],
-              [{ text: 'Найти фильм по кадру', web_app: { url: `${baseUrl}/find-by-frame` } }],
-            ],
-          }
+          `Ваш числовой Telegram ID: <code>${fromId ?? chatId}</code>\n\nСкопируйте это число в переменную <code>TELEGRAM_ADMIN_ID</code> на сервере, чтобы включить команды администратора в боте.`
+        );
+        res.json({ ok: true });
+        return;
+      }
+
+      if (text.startsWith('/start')) {
+        await sendWithMiniAppFallback(
+          '<b>Добро пожаловать в КиноКод!</b>\n\nИщите фильмы, присылайте кадр прямо в этот чат для распознавания и сохраняйте подборки в «Хочу посмотреть».',
+          [
+            [{ text: 'Открыть КиноКод', web_app: { url: baseUrl } }],
+            [{ text: 'Найти фильм по кадру', web_app: { url: `${baseUrl}/find-by-frame` } }],
+          ]
         );
         res.json({ ok: true });
         return;
       }
 
       if (!isOwner) {
-        await sendTelegramMessage(
-          chatId,
-          'Нажмите кнопку ниже, чтобы открыть каталог фильмов и поиск по кадру КиноКод:',
-          {
-            inline_keyboard: [[{ text: 'Открыть КиноКод', web_app: { url: baseUrl } }]],
-          }
+        const isAdminCmd =
+          text.startsWith('/stats') || text.startsWith('/news') || text.startsWith('/ad');
+        const extraHint = isAdminCmd
+          ? `\n\n<i>Команды администратора доступны только владельцу (TELEGRAM_ADMIN_ID). Ваш ID: <code>${fromId ?? chatId}</code></i>`
+          : '';
+        await sendWithMiniAppFallback(
+          `Нажмите кнопку ниже, чтобы открыть каталог фильмов и поиск по кадру КиноКод:${extraHint}`,
+          [[{ text: 'Открыть КиноКод', web_app: { url: baseUrl } }]]
         );
         res.json({ ok: true });
         return;
@@ -978,7 +1126,50 @@ async function startServer() {
     }
   });
 
-  // Admin: register Telegram webhook
+  // Admin: Telegram diagnostics (getMe + getWebhookInfo + adminId validation)
+  app.get('/api/admin/telegram/diagnostics', requireAdmin, async (req, res) => {
+    const diag = await getTelegramDiagnostics();
+    const adminRaw = process.env.TELEGRAM_ADMIN_ID?.trim() || '';
+    const adminNum = Number(adminRaw);
+    res.json({
+      ...diag,
+      resolvedBaseUrl: getBaseUrl(req),
+      adminIdConfigured: Boolean(adminRaw),
+      adminIdValid: Boolean(adminRaw) && Number.isInteger(adminNum) && adminNum > 0,
+    });
+  });
+
+  // Admin: send test message to TELEGRAM_ADMIN_ID
+  app.post('/api/admin/telegram/test', requireAdmin, async (req, res) => {
+    const adminRaw = process.env.TELEGRAM_ADMIN_ID?.trim() || '';
+    const adminNum = Number(adminRaw);
+    if (!adminRaw || !Number.isInteger(adminNum) || adminNum <= 0) {
+      res.status(400).json({
+        error:
+          'TELEGRAM_ADMIN_ID должен быть числовым ID (узнайте его через команду /myid в вашем боте).',
+      });
+      return;
+    }
+    const baseUrl = getBaseUrl(req);
+    const result = await sendTelegramMessage(
+      adminNum,
+      `<b>КиноКод на связи!</b>\n\nБот и вебхук работают корректно.\nДомен: <code>${escapeHtml(baseUrl)}</code>`,
+      {
+        inline_keyboard: [[{ text: 'Открыть КиноКод', web_app: { url: baseUrl } }]],
+      }
+    );
+    if (!result.ok) {
+      res.status(400).json({
+        error:
+          result.description ||
+          'Telegram отклонил отправку. Убедитесь, что вы уже нажали Start в диалоге с этим ботом.',
+      });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // Admin: register Telegram webhook + menu button
   app.post('/api/admin/telegram/set-webhook', requireAdmin, async (req, res) => {
     const baseUrl = getBaseUrl(req);
     const result = await registerTelegramWebhook(baseUrl);
@@ -986,7 +1177,11 @@ async function startServer() {
       res.status(400).json({ error: result.description || 'Не удалось привязать вебхук.' });
       return;
     }
-    res.json({ ok: true, webhookUrl: `${baseUrl}/api/telegram/webhook` });
+    res.json({
+      ok: true,
+      webhookUrl: `${baseUrl}/api/telegram/webhook`,
+      menuConfigured: Boolean(result.menuConfigured),
+    });
   });
 
   // Admin: upsert curated film + legal watch links (preserving existing click counts)
